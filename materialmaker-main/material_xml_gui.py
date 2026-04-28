@@ -18,6 +18,8 @@ class DataSeries:
     unit: str = ""
     values: List[str] = field(default_factory=list)
     default: str = ""
+    upper_limit: str = ""
+    lower_limit: str = ""
 
 
 @dataclass
@@ -28,6 +30,8 @@ class PropertyEntry:
     independent_series: List[DataSeries] = field(default_factory=list)
     interpolation: Optional[str] = None
     extrapolation: Optional[str] = None
+    normalized: Optional[str] = None
+    cached: Optional[str] = None
     option_parameter_name: str = "Options Variable"
 
 
@@ -38,6 +42,40 @@ class MaterialEntry:
     material_class: str = ""
     subclass: str = ""
     properties: List[PropertyEntry] = field(default_factory=list)
+
+
+UNIT_NAME_MAP: Dict[str, str] = {
+    "Pa": "Stress",
+    "kg m^-3": "Density",
+    "C": "Temperature",
+    "C^-1": "InvTemp1",
+    "J kg^-1 C^-1": "Specific Heat Capacity",
+    "W m^-1 C^-1": "Thermal Conductivity",
+    "ohm m": "Electrical Resistivity",
+    "S m^-1": "Electrical Conductivity",
+    "Pa s": "Dynamic Viscosity",
+    "m m^-1": "Strain",
+    "Pa^-1": "Inverse Stress",
+    "m": "Length",
+    "m^-1": "Inverse Length",
+    "s": "Time",
+    "J": "Energy",
+    "J m^-2": "Fracture Energy",
+    "J m^-3": "MAPDL Enthalpy",
+    "J kg^-1": "Energy Density by Mass",
+    "J mol^-1": "Molar Energy",
+    "J C^-1": "Thermal Capacitance",
+    "kg kmol^-1": "Molar Mass",
+    "m^3": "Section Modulus",
+    "m s^-1": "Velocity",
+    "s m^-1": "Shock Velocity",
+    "radian": "Angle",
+    "T": "Magnetic Flux Density",
+    "A m^-1": "Magnetic Field Intensity",
+    "H m^-1": "Magnetic Permeability",
+    "Pa m^-1": "Gasket Stiffness",
+    "Pa C^-1": "Pressure Derivative wrt Temperature",
+}
 
 
 class EngineeringDataBuilder:
@@ -70,7 +108,11 @@ class EngineeringDataBuilder:
         if not unit_text.strip():
             ET.SubElement(parent, "Unitless")
             return
-        units = ET.SubElement(parent, "Units")
+        unit_key = unit_text.strip()
+        attrs: Dict[str, str] = {}
+        if unit_key in UNIT_NAME_MAP:
+            attrs["name"] = UNIT_NAME_MAP[unit_key]
+        units = ET.SubElement(parent, "Units", **attrs)
         for token in unit_text.split():
             node = ET.SubElement(units, "Unit")
             if "^" in token:
@@ -141,6 +183,10 @@ class EngineeringDataBuilder:
                     ET.SubElement(opt, "Data").text = "Interpolation Options"
                     if prop.interpolation:
                         ET.SubElement(opt, "Qualifier", name="AlgorithmType").text = prop.interpolation
+                    if prop.normalized:
+                        ET.SubElement(opt, "Qualifier", name="Normalized").text = prop.normalized
+                    if prop.cached:
+                        ET.SubElement(opt, "Qualifier", name="Cached").text = prop.cached
                     if prop.extrapolation:
                         ET.SubElement(opt, "Qualifier", name="ExtrapolationType").text = prop.extrapolation
 
@@ -159,11 +205,15 @@ class EngineeringDataBuilder:
                     ET.SubElement(pval, "Data").text = self._to_csv(indep.values)
                     ET.SubElement(pval, "Qualifier", name="Variable Type").text = self._var_type("Independent", len(indep.values))
                     ET.SubElement(pval, "Qualifier", name="Field Variable").text = indep.name
-                    if indep.unit:
-                        ET.SubElement(pval, "Qualifier", name="Field Units").text = indep.unit
                     default_val = indep.default if indep.default else (indep.values[0] if indep.values else "")
                     if default_val:
                         ET.SubElement(pval, "Qualifier", name="Default Data").text = default_val
+                    if indep.unit:
+                        ET.SubElement(pval, "Qualifier", name="Field Units").text = indep.unit
+                    if indep.upper_limit:
+                        ET.SubElement(pval, "Qualifier", name="Upper Limit").text = indep.upper_limit
+                    if indep.lower_limit:
+                        ET.SubElement(pval, "Qualifier", name="Lower Limit").text = indep.lower_limit
 
         metadata = ET.SubElement(doc, "Metadata")
         for (name, unit), pid in sorted(self.param_ids.items(), key=lambda x: int(x[1][2:])):
@@ -189,8 +239,12 @@ class TextListParser:
     DESCRIPTION: ...
     PROPERTY: Density
     PQUAL: Field Variable Compatible=Temperature
+    INTERPOLATION: Linear Multivariate (Qhull)
+    EXTRAPOLATION: Projection to the Bounding Box
+    NORMALIZED: True
+    CACHED: True
     DEP: Density|kg m^-3|2700
-    IND: Temperature|C|22|22
+    IND: Temperature|C|22|22|Program Controlled|Program Controlled
     ENDPROPERTY
     PROPERTY: IsotropicElasticity
     PQUAL: Behavior=Isotropic
@@ -245,13 +299,25 @@ class TextListParser:
                 p.interpolation = val
             elif key == "EXTRAPOLATION" and p:
                 p.extrapolation = val
+            elif key == "NORMALIZED" and p:
+                p.normalized = val
+            elif key == "CACHED" and p:
+                p.cached = val
             elif key in {"DEP", "IND"} and p:
                 parts = [x.strip() for x in val.split("|")]
-                if len(parts) not in (3, 4):
-                    raise ValueError(f"Expected name|unit|values or name|unit|values|default, got: {val}")
+                if len(parts) < 3 or len(parts) > 6:
+                    raise ValueError(f"Expected name|unit|values[|default[|upper_limit|lower_limit]], got: {val}")
                 name, unit, values = parts[0], parts[1], parts[2]
-                default = parts[3] if len(parts) == 4 else ""
-                series = DataSeries(name=name, unit=unit, values=[v.strip() for v in values.split(",")], default=default)
+                default = parts[3] if len(parts) >= 4 else ""
+                upper_limit = parts[4] if len(parts) >= 5 else ""
+                lower_limit = parts[5] if len(parts) >= 6 else ""
+                series = DataSeries(
+                    name=name, unit=unit,
+                    values=[v.strip() for v in values.split(",")],
+                    default=default,
+                    upper_limit=upper_limit,
+                    lower_limit=lower_limit,
+                )
                 if key == "DEP":
                     p.dependent_series.append(series)
                 else:
@@ -324,20 +390,27 @@ class App(tk.Tk):
         ttk.Label(prop, text="Extrapolation").grid(row=1, column=2, sticky="w")
         ttk.Entry(prop, textvariable=self.extrap, width=28).grid(row=1, column=3, sticky="we", padx=4)
 
-        ttk.Label(prop, text="Qualifiers (key=value per line)").grid(row=2, column=0, sticky="nw")
+        self.normalized = tk.StringVar()
+        self.cached = tk.StringVar()
+        ttk.Label(prop, text="Normalized").grid(row=2, column=0, sticky="w")
+        ttk.Entry(prop, textvariable=self.normalized, width=10).grid(row=2, column=1, sticky="w", padx=4)
+        ttk.Label(prop, text="Cached").grid(row=2, column=2, sticky="w")
+        ttk.Entry(prop, textvariable=self.cached, width=10).grid(row=2, column=3, sticky="w", padx=4)
+
+        ttk.Label(prop, text="Qualifiers (key=value per line)").grid(row=3, column=0, sticky="nw")
         self.prop_qualifiers = tk.Text(prop, width=55, height=4)
-        self.prop_qualifiers.grid(row=2, column=1, sticky="we", padx=4)
+        self.prop_qualifiers.grid(row=3, column=1, sticky="we", padx=4)
 
-        ttk.Label(prop, text="Dependent series (name|unit|v1,v2)").grid(row=2, column=2, sticky="nw")
+        ttk.Label(prop, text="Dependent series (name|unit|v1,v2)").grid(row=3, column=2, sticky="nw")
         self.dep_series_text = tk.Text(prop, width=55, height=4)
-        self.dep_series_text.grid(row=2, column=3, sticky="we", padx=4)
+        self.dep_series_text.grid(row=3, column=3, sticky="we", padx=4)
 
-        ttk.Label(prop, text="Independent series (name|unit|v1,v2|default)").grid(row=3, column=0, sticky="nw")
+        ttk.Label(prop, text="Independent series (name|unit|v1,v2|default|upper|lower)").grid(row=4, column=0, sticky="nw")
         self.ind_series_text = tk.Text(prop, width=110, height=4)
-        self.ind_series_text.grid(row=3, column=1, columnspan=3, sticky="we", padx=4, pady=4)
+        self.ind_series_text.grid(row=4, column=1, columnspan=3, sticky="we", padx=4, pady=4)
 
         btn_frame = ttk.Frame(prop)
-        btn_frame.grid(row=4, column=0, columnspan=4, pady=4)
+        btn_frame.grid(row=5, column=0, columnspan=4, pady=4)
         ttk.Button(btn_frame, text="Add Property", command=self.add_property).pack(side="left", padx=4)
         ttk.Button(btn_frame, text="Add Isotropic Elasticity (Mechanical)", command=self.add_isotropic_elasticity).pack(side="left", padx=4)
         ttk.Button(btn_frame, text="Clear Property Inputs", command=self.clear_property_inputs).pack(side="left", padx=4)
@@ -395,6 +468,8 @@ class App(tk.Tk):
         self.option_name.set("Options Variable")
         self.interp.set("")
         self.extrap.set("")
+        self.normalized.set("")
+        self.cached.set("")
         self.prop_qualifiers.delete("1.0", "end")
         self.dep_series_text.delete("1.0", "end")
         self.ind_series_text.delete("1.0", "end")
@@ -421,6 +496,8 @@ class App(tk.Tk):
                 name=name, qualifiers=qualifiers, dependent_series=deps, independent_series=inds,
                 interpolation=self.interp.get().strip() or None,
                 extrapolation=self.extrap.get().strip() or None,
+                normalized=self.normalized.get().strip() or None,
+                cached=self.cached.get().strip() or None,
                 option_parameter_name=self.option_name.get().strip() or "Options Variable"
             )
             self.pending_properties.append(prop)
